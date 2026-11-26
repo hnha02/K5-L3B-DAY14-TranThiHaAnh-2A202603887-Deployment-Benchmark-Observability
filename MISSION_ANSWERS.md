@@ -373,22 +373,33 @@ Sau 10 request, `GET /me/usage` trả `{"requests":10,"input_tokens":40,"output_
 
 **Lỗi nhỏ phát hiện được:** response của `/ask` có field `budget_remaining_usd` nhưng code gán `usage.total_cost_usd` (`app.py` dòng 160), tức số tiền **đã dùng**. Output trên cho thấy giá trị này tăng dần (1.9e-05 → 0.000193) thay vì giảm.
 
-**Cách mình làm cho Part 6** (theo yêu cầu $10/tháng, lưu trong Redis):
+**Cách mình làm cho Part 6** ([`06-lab-complete/app/cost_guard.py`](06-lab-complete/app/cost_guard.py), lưu trong Redis, budget lấy từ env `DAILY_BUDGET_USD` (mặc định $1) và `MONTHLY_BUDGET_USD` (mặc định $10)):
 
 ```python
-def check_budget(user_id: str, estimated_cost: float) -> bool:
-    month_key = datetime.now(timezone.utc).strftime("%Y-%m")
-    key = f"budget:{user_id}:{month_key}"          # mỗi tháng một key → tự "reset" đầu tháng
-    current = float(r.get(key) or 0)
-    if current + estimated_cost > MONTHLY_BUDGET_USD:  # đọc từ env, mặc định 10
-        return False                                    # endpoint trả 402
-    r.incrbyfloat(key, estimated_cost)                  # cộng nguyên tử trong Redis
-    r.expire(key, 32 * 24 * 3600)                       # tự xoá sau ~1 tháng
-    return True
+def _keys():                                   # mỗi kỳ một key → tự "reset" khi sang ngày/tháng mới
+    now = datetime.now(timezone.utc)
+    return f"cost:daily:{now:%Y-%m-%d}", f"cost:monthly:{now:%Y-%m}"
+
+def check_budget():                            # gọi TRƯỚC khi gọi LLM
+    for period, key, budget in (("daily", daily_key, settings.daily_budget_usd),
+                                ("monthly", monthly_key, settings.monthly_budget_usd)):
+        spent = float(r.get(key) or 0)
+        if budget > 0 and spent >= budget:
+            raise HTTPException(402, {"error": f"{period} budget exceeded", ...})
+        # ≥ 80% budget → log cảnh báo "budget_warning"
+
+def record_cost(input_tokens, output_tokens):  # gọi SAU khi LLM trả lời, theo token thật
+    cost = input_tokens / 1000 * 0.00015 + output_tokens / 1000 * 0.0006
+    pipe = r.pipeline()
+    pipe.incrbyfloat(daily_key, cost);   pipe.expire(daily_key, 2 * 24 * 3600)
+    pipe.incrbyfloat(monthly_key, cost); pipe.expire(monthly_key, 32 * 24 * 3600)
+    pipe.execute()
 ```
 
-- Lưu trong Redis để mọi instance thấy chung một số dư, và restart không làm mất.
-- `INCRBYFLOAT` là thao tác nguyên tử. Muốn chặt chẽ tuyệt đối (hai request cùng đọc `current` rồi cùng vượt budget) thì gộp đọc, so sánh và cộng vào một Lua script hoặc `MULTI/EXEC`.
+- Lưu trong Redis để mọi worker và instance thấy chung một số tiền đã chi, và restart không làm mất. Key cũ tự hết hạn.
+- Tách **kiểm tra trước** và **ghi sau** vì chỉ sau khi LLM trả lời mới biết chính xác số token. `INCRBYFLOAT` là nguyên tử nên không mất lần cộng nào khi nhiều request ghi cùng lúc.
+- Đánh đổi: nếu nhiều request cùng lọt qua `check_budget` ngay sát ngưỡng thì tổng chi có thể vượt budget một chút (bằng chi phí của các request đang chạy dở). Với budget theo ngày/tháng thì chấp nhận được. Muốn chặt tuyệt đối thì phải "giữ chỗ" chi phí ước tính bằng Lua script trước khi gọi LLM, rồi điều chỉnh lại sau.
+- Budget hiện tính chung cho cả service (bảo vệ hóa đơn tổng). Muốn giới hạn riêng từng user thì thêm `user_id` (hoặc hash API key) vào tên key, giống rate limiter.
 - **Vì sao cần cả rate limit lẫn cost guard:** rate limit bảo vệ **tốc độ** (chống spam, chống DoS, chia đều tài nguyên). Cost guard bảo vệ **tiền**. Một user gửi đúng 10 request/phút nhưng mỗi câu dài 100k token vẫn đốt hết budget mà không vi phạm rate limit. Ngược lại, budget còn nhiều nhưng một user gửi 1000 request/giây vẫn làm sập service.
 
 ## Part 5: Scaling & Reliability
@@ -549,7 +560,118 @@ Xong thì `docker compose -p k5-day14-scaling down`.
 
 ## Part 6: Final Project — output `check_production_ready.py`
 
-_(CP5)_
+Code trong `06-lab-complete/`:
+- `app/config.py`, `auth.py`, `redis_client.py`;
+- `rate_limiter.py`: sliding window trên Redis sorted set, chạy nguyên tử bằng Lua script, header `Retry-After`;
+- `cost_guard.py`: budget ngày và tháng trên Redis, trả 402;
+- `main.py`: log JSON, `/health`, `/ready`, lifespan, xử lý lỗi không lộ stack trace;
+- `Dockerfile` multi-stage (63 MB theo script chấm, tức dung lượng nén `docker image inspect .Size`; `docker images` hiển thị 286 MB đã giải nén, vẫn dưới 500 MB), `docker-compose.yml`, `.dockerignore`, `.env.example`, `railway.toml`, `render.yaml`.
+
+**Về môi trường chạy script:** máy làm bài là Windows và không có distro Ubuntu trong WSL2, nên mình chạy script chấm hai lần:
+1. **Bản đầy đủ trên Windows có Docker:** 11/12 tiêu chí, **42/42 mục kiểm tra con đạt**. Mục 11 báo ⚠️ chỉ ở bước "SIGTERM lúc đang có request", vì Windows không gửi được SIGTERM (README lưu ý số 2). Phần Docker của mục 11 (`docker stop` → exit 0 trong 0.9 s) đạt ✅.
+2. **Trong container Linux** (`python:3.11-slim`, `os.name = posix`, `--skip-docker` vì phần Docker đã chạy ở lần 1): bước SIGTERM của mục 11 **✅ đạt**: request vẫn 200, process thoát với exit code 0.
+
+Ghép hai lần chạy thì không còn mục kiểm tra con nào ❌ hay ⚠️. Chạy lại trên Linux/macOS có Docker sẽ ra `PASS 12/12`.
+
+**Lần 1: `python check_production_ready.py` (Windows + Docker 28.4, 2026-11-26):**
+
+```text
+✅ 1. Dockerfile (multi-stage, < 500 MB)
+     ✅ Dockerfile tồn tại
+     ✅ requirements.txt tồn tại
+     ✅ Multi-stage build (≥ 2 lệnh FROM)
+     ✅ Base image gọn (slim / alpine / distroless) — stage cuối dùng python:3.11-slim
+     ✅ Chạy bằng user non-root
+     ✅ Có HEALTHCHECK
+     ✅ Docker: build image thành công — 1s
+     ✅ Docker: image < 500 MB — 63 MB
+     ✅ Docker: container chạy được, GET /health → 200
+✅ 2. docker-compose.yml (agent + redis)
+     ✅ docker-compose.yml tồn tại
+     ✅ Có service agent (build từ Dockerfile) + redis — services: agent, redis — đọc bằng docker compose config
+     ✅ Service agent kết nối redis (REDIS_URL + depends_on)
+✅ 3. .dockerignore
+     ✅ .dockerignore tồn tại và có nội dung
+     ✅ .dockerignore loại trừ .env (secrets)
+     ✅ .dockerignore loại trừ __pycache__, venv
+✅ 4. Health check endpoint (GET /health)
+     ✅ Code có route /health
+     ✅ Khi chạy: GET /health → 200 — uvicorn --workers 2
+✅ 5. Readiness endpoint (GET /ready)
+     ✅ Code có route /ready
+     ✅ Khi chạy: GET /ready → 200
+     ✅ Khi chạy: Redis mất kết nối → /ready 503 (còn /health vẫn 200)
+✅ 6. API Key authentication
+     ✅ Code đọc header X-API-Key
+     ✅ Khi chạy: thiếu / sai API key → 401
+     ✅ Khi chạy: API key đúng → 200
+✅ 7. Rate limiting
+     ✅ Code trả HTTP 429 khi vượt giới hạn
+     ✅ Khi chạy: vượt giới hạn → 429 — 429 sau 5 request thành công (RATE_LIMIT_PER_MINUTE=5)
+     ✅ Khi chạy: state nằm trong Redis — restart agent vẫn bị 429
+✅ 8. Cost guard
+     ✅ Code trả HTTP 402 khi hết budget
+     ✅ Khi chạy: hết budget → 402 — 402 ở request thứ 1
+✅ 9. Config từ environment variables
+     ✅ app/config.py đọc biến môi trường
+     ✅ .env.example liệt kê đủ biến cấu hình
+     ✅ .env nằm trong .gitignore
+     ✅ Không hard-code secret trong code
+     ✅ Khi chạy: agent dùng AGENT_API_KEY và RATE_LIMIT_PER_MINUTE từ env
+✅ 10. Structured logging
+     ✅ Code ghi log dạng JSON
+     ✅ Khi chạy: mọi dòng log của app là JSON hợp lệ — 15 dòng JSON
+⚠️  11. Graceful shutdown
+     ✅ Code xử lý SIGTERM / lifespan shutdown
+     ⚠️  Khi chạy: SIGTERM lúc đang có request → request vẫn 200, process tự thoát — chưa kiểm tra được — Windows không gửi được SIGTERM (phần Docker sẽ kiểm tra)
+     ✅ Docker: `docker stop` tắt êm (exit code 0, < 10s) — exit code 0, 0.9s
+✅ 12. Public URL ready (Railway / Render config)
+     ✅ Có railway.toml hoặc render.yaml (không chỉ toàn comment)
+     ✅ railway.toml: builder + healthcheckPath = "/health"
+     ✅ render.yaml: web service + healthCheckPath /health
+     ✅ render.yaml: secret không ghi thẳng giá trị (generateValue / sync: false)
+     ✅ App lắng nghe theo biến PORT do platform cấp
+================================================================
+  📋 Checklist Deliverable
+     ✅ Dockerfile (multi-stage, < 500 MB)
+     ✅ docker-compose.yml (agent + redis)
+     ✅ .dockerignore
+     ✅ Health check endpoint (GET /health)
+     ✅ Readiness endpoint (GET /ready)
+     ✅ API Key authentication
+     ✅ Rate limiting
+     ✅ Cost guard
+     ✅ Config từ environment variables
+     ✅ Structured logging
+     ⚠️  Graceful shutdown
+     ✅ Public URL ready (Railway / Render config)
+----------------------------------------------------------------
+  Result: 11/12 tiêu chí đạt · 42/42 checks passed
+```
+
+**Lần 2: trong container Linux, bước SIGTERM của mục 11:**
+
+```text
+$ docker run --rm --network p6-check -v "<repo>:/src:ro" python:3.11-slim sh -c "... python check_production_ready.py --skip-docker --redis-url redis://p6-redis:6379/0"
+os.name = posix Linux
+...
+⚠️  11. Graceful shutdown
+     ✅ Code xử lý SIGTERM / lifespan shutdown
+     ✅ Khi chạy: SIGTERM lúc đang có request → request vẫn 200, process tự thoát — exit code 0
+     ⚠️  Docker: `docker stop` tắt êm (exit code 0, < 10s) — chưa chạy (--skip-docker)
+```
+
+(Mục 11 ở lần 2 vẫn hiện ⚠️ chỉ vì phần Docker bị bỏ qua bằng `--skip-docker`; phần đó đã ✅ ở lần 1. Các tiêu chí 2–10 và 12 ở lần 2 cũng đều ✅.)
+
+**Kiểm tra thủ công thêm** (stack `docker compose -p k5-day14-final up`):
+- Input sai trả lỗi rõ ràng, không lộ stack trace:
+  - `question` rỗng hoặc thiếu field → 422 `{"error":"Invalid request","details":[{"field":"question","msg":"..."}]}`;
+  - JSON hỏng → 422 `{"field":"body","msg":"JSON decode error"}`;
+  - chỉ có dấu cách → 422.
+- Tắt Redis:
+  - `/ready` → 503 `{"ready":false,"reason":"redis unavailable"}`;
+  - `/health` vẫn 200;
+  - `/ask` → 503 `{"error":"Service temporarily unavailable"}` kèm `Retry-After`.
 
 ## AI log
 
@@ -557,7 +679,8 @@ _(CP5)_
 |------|---------|----------------|
 | Part 1 | Claude Code | Chạy bản develop/production, đọc code, soạn nháp câu trả lời. Đã tự kiểm tra lại kết quả chạy và dòng code dẫn chứng |
 | Part 2 | Claude Code | Soạn nháp câu trả lời về Dockerfile, build image và đo kích thước, chạy stack Compose, vẽ sơ đồ kiến trúc. Số MB là số đo trên máy mình |
+| Part 3 | Claude Code | Cài Railway CLI, tạo project + Redis + service, đặt biến môi trường, deploy, chạy 4 lệnh tự kiểm; soạn nháp so sánh railway.toml/render.yaml và pipeline Cloud Run. Ảnh Railway do mình tự chụp |
 | Part 4 | Claude Code | Chạy các lệnh curl 401/403/200/429, che token trong output, soạn nháp giải thích JWT, rate limiter, cost guard |
-| Part 6 | Claude Code | Viết code các TODO trong `06-lab-complete/` (config, auth, rate limit Redis + Lua, cost guard, log JSON, lifespan, Dockerfile, compose, railway.toml, render.yaml), chạy `check_production_ready.py` trên Windows và trong container Linux. Mình đã đọc lại và chạy thử từng phần |
-| Part 3 | Claude Code | Cài Railway CLI, tạo project + Redis + service, đặt biến môi trường, deploy, chạy 4 lệnh tự kiểm; soạn nháp so sánh railway.toml/render.yaml và pipeline Cloud Run |
 | Part 5 | Claude Code | Chạy health/ready, test SIGTERM trong container, chạy stack 3 instance, test tắt một instance, soạn nháp giải thích |
+| Part 6 | Claude Code | Viết code các TODO trong `06-lab-complete/` (config, auth, rate limit Redis + Lua, cost guard, log JSON, lifespan, Dockerfile, compose, railway.toml, render.yaml), chạy `check_production_ready.py` trên Windows và trong container Linux. Mình đã đọc lại và chạy thử từng phần |
+| Part 7 | Claude Code | Chạy load test, eval, sửa knowledge base, viết job CI; bật stack Prometheus/Grafana/Jaeger, sửa lỗi `PYTHONUSERBASE` trong Dockerfile mẫu, chạy thí nghiệm A–E và đo thời gian tới lúc alert firing bằng script hỏi Prometheus API, tìm trace qua Jaeger API, chạy Locust scale 1/3 (phát hiện cần `--no-deps`), soạn nháp `BENCHMARK_REPORT.md`. Ảnh Grafana/Jaeger/Prometheus do mình tự chụp. Mọi số liệu lấy từ file JSON/CSV và API, không ước lượng (đã đối chiếu tự động 68 giá trị) |

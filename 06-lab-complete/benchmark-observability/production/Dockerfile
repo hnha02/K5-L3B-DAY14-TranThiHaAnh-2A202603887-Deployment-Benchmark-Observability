@@ -27,6 +27,9 @@ USER agent
 
 ENV PATH=/home/agent/.local/bin:$PATH
 ENV PYTHONPATH=/app
+# User "agent" có home là /app → Python mặc định tìm user site-packages ở /app/.local.
+# Package được cài ở /home/agent/.local nên phải chỉ rõ, nếu không sẽ "No module named 'uvicorn'".
+ENV PYTHONUSERBASE=/home/agent/.local
 ENV PYTHONDONTWRITEBYTECODE=1
 ENV PYTHONUNBUFFERED=1
 

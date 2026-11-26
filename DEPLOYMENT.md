@@ -32,7 +32,7 @@ railway domain --service agent
 
 ## Test Commands
 
-Đặt biến trước khi test. `AGENT_API_KEY` lấy trong Railway → service `agent` → Variables, không ghi trong repo.
+Đặt biến trước khi test. `AGENT_API_KEY` lấy trong Railway → service `agent` → Variables, không ghi trong repo. **Lab Coach:** key được gửi riêng kèm bài nộp trên LMS.
 
 ```bash
 BASE=https://agent-production-be675708.up.railway.app
